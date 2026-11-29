@@ -100,6 +100,16 @@ cv = bm.verts.new(Vector((hx, hy, safe_interior_z)))
 3. **Viewport shading**: Mark edges with dihedral angle `> 35°` as sharp (`e.smooth = False`) in `stl_harden.py` before saving `.blend` (zero geometry/STL change).
 4. **Detection (`verify_and_compare.py` Gate 1B)**: Automatically detects coplanar 180° foldover edges (`dot < -0.9999`, `|sd0|, |sd1| < 0.01 mm`, `same_side == True`), renders a Bambu-equivalent **Flat-Shaded close-up (`qa_foldover_flat.png`)**, and hard-fails on any major visible foldover (`L > 5 mm * scale_f` or `A > 1.5 mm² * scale_f²`).
 
+### 1.8 Capping Open Shells Seated on Solid Hosts (Avoiding Semi-Enclosed Internal Cavities)
+**Symptom**: A repaired STL passes `b=0, nm=0, comps=1` and looks flawless outside, yet **Bambu Studio** warns `"1 unsupported overhang region"` even with automatic Tree Support enabled — and slicing preview around the hat/head seam reveals a flat `~35 cm²`, `1–5 mm` tall air pocket trapped under the hat!
+**Root Cause**:
+- When an open shell seated on a solid host (e.g., knitted beanie hat sitting on top of a solid head + headband) has its bottom loop recessed **upward** into the hat dome (away from the head), it leaves a thin horizontal air gap between the head crown and the hat cap.
+- If even a few rim vertices sit `0.2–0.3 mm` proud of the headband, a microscopic slit connects that internal air pocket to outside air — so single-shell extraction (`comps == 1`) **cannot** remove it, while Tree Support **cannot** grow into a 360°-boxed `1–4 mm` internal chamber!
+**Fix**:
+1. Whenever an open shell rests directly on a larger solid host (hat on head, helmet, collar/cuff over torso/arm), extrude its open boundary loop **inward and downward into the solid host core** (e.g., `v.co = v.co.lerp(host_core_pt, 0.45)`, verified strictly negative signed distance inside the host) and centroid-fan cap there. After `MANIFOLD` union, shell + host fuse 100% solid with zero air gap.
+2. For thin curved overlays solidified onto a host (`radial_solidify_inward`), measure median distance `p50_dist` to the host and ensure `thickness > p50_dist` (while `<= 30%` of host depth) so no thin air pocket remains behind the overlay.
+3. Always rely on `verify_and_compare.py` **Gate 1C (Internal Cavity Scan)** to automatically catch any 360°-boxed narrow internal air pocket before exporting to slicers.
+
 ---
 
 ## 2. Blender 4.5+/5.x `bmesh`, Boolean & STL Pitfalls
@@ -140,3 +150,15 @@ cv = bm.verts.new(Vector((hx, hy, safe_interior_z)))
      1. Build the final `.blend` in a UI scene (`read_factory_settings(use_empty=False)` with default `Cube`/`Camera`/`Light` removed) and call `configure_mm_blend_scene(obj, target_height_mm=H)` from `scripts/stl_harden.py` (`METRIC / MILLIMETERS / scale_length=0.001`, all `VIEW_3D` `clip_start=1.0`, `clip_end=max(100000.0, 50.0*H)`, `grid_scale=0.001`, centered initial view).
      2. Harden with `safe_triangulate_and_stl_harden(bm, unit="mm")` (nudge `~0.022 mm`, `area_tol=1e-5 mm²`) and export binary STL with `global_scale=1.0, use_scene_unit=False`.
      3. Verify with `verify_and_compare.py --stl-unit mm --target-height-mm <H>` (sets `cam_data.clip_end >= 25 * r_h` and hard-fails if anyone accidentally exports a `<= 10` meter-scale STL!).
+
+10. **Concave N-gon Chord-Splitting (`concave_poke = 0`) & Flat `Z=0` Base `-Z` Normal Protection**:
+    - **Trap A (`concave_poke` foldovers)**: Even with vertex-disjoint batching, earlier `BEAUTY` passes on adjacent N-gons can introduce a pre-existing chord edge between two vertices of a giant post-Boolean concave N-gon (e.g. a `937v` notched ring or coplanar `Z=0` base); falling back to `bmesh.ops.poke()` immediately folds giant coplanar 180° triangles across the concave notch.
+    - **Trap B (`Z=0` base flip & `-0.007 mm` dip)**: Nudging a `float32`-degenerate triangle on the flat `Z=0` build-plate base along an arbitrary normal can push a vertex to `Z = -0.007 mm`; clamping `z = 0` afterward without checking cyclic orientation flips thin base triangles to `+Z` (`dot = -1.000`).
+    - **Fix (built into `scripts/stl_harden.py`)**:
+      1. Process concave N-gons **largest-first**, and whenever a concave N-gon has chord edges, run `bmesh.ops.subdivide_edges(bm, edges=chords, cuts=1)` to break the chords instead of falling back to `poke()` (`concave_poke == 0`).
+      2. For any degenerate or upward-facing (`cr.z >= 0`) triangle on the `Z=0` base, keep cyclic vertex order `(va, vb, v_opp)` on the longest edge `va -> vb` and project `v_opp` strictly `nudge` onto the outward `-Z` side via `Vector((0, 0, -1)).cross(ed_n)` with `z = 0.0` (guaranteed `Z_min == 0.000000 mm` and `n.z < 0`).
+
+11. **Native-mm `< 0.001 mm` Non-Edge Vertex Proximity & Materialise Magics Noise Shells**:
+    - **Symptom**: Even at native mm scale (`Z = 291.44 mm`) with `b=0, nm=0, comps=1, dup32=0`, Materialise Magics reports `V = V_blender - 1` (1 vertex welded on import!), `2 shells (1 noise shell)`, `1 inverted normal`, and blank volume/area.
+    - **Root Cause**: Binary STL has no vertex-index table; Magics welds vertices closer than `~0.00003–0.0005 mm` on import. A single non-edge vertex pair `0.000024 mm` (24 nm) apart gets welded into a pinch, splitting off a microscopic inverted noise triangle.
+    - **Fix (built into `scripts/stl_harden.py`, ~2–3s)**: Run a `KDTree` proximity pass separating all vertex pairs `< 0.0012 mm` (keeping `dz = 0` on `Z=0` base), skipping full `KDTree` rebuilds once `close_pairs == 0` so multi-round base checks stay instant. `verify_and_compare.py` Gate 1B audits `pairs < 0.001 mm` and `nm_verts == 0`.

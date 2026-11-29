@@ -19,11 +19,41 @@ def parse_args():
     p = argparse.ArgumentParser(description="Diagnose mesh topology for 3D printing repair.")
     p.add_argument("--input", default=None, help="Path to .blend, .obj, or .stl (optional if .blend already loaded).")
     p.add_argument("--object", default=None, help="Specific mesh object name (defaults to largest mesh).")
+    p.add_argument("--all-objects", action="store_true", help="Join all mesh objects (except --exclude-objects) for unified multi-object diagnosis.")
+    p.add_argument("--exclude-objects", default="", help="Comma-separated object names to exclude with --all-objects (e.g. 'Text').")
     p.add_argument("--skip-floating", action="store_true", help="Skip inter-component floating distance check.")
     return p.parse_args(argv)
 
 
-def load_mesh_object(input_path, obj_name):
+def _summarize_mesh_objects(meshes):
+    """Print an inventory of all MESH objects (highlighting flat 2D planes like Text annotations)."""
+    print(f"MESH_OBJECTS: {len(meshes)}")
+    for idx, o in enumerate(sorted(meshes, key=lambda x: x.name), 1):
+        bm_o = bmesh.new()
+        bm_o.from_mesh(o.data)
+        xs = [v.co.x for v in bm_o.verts]
+        ys = [v.co.y for v in bm_o.verts]
+        zs = [v.co.z for v in bm_o.verts]
+        dx = (max(xs) - min(xs)) if xs else 0.0
+        dy = (max(ys) - min(ys)) if ys else 0.0
+        dz = (max(zs) - min(zs)) if zs else 0.0
+        nb = sum(1 for e in bm_o.edges if e.is_boundary)
+        nnm = sum(1 for e in bm_o.edges if not e.is_manifold)
+        nw = sum(1 for e in bm_o.edges if e.is_wire)
+        ng = sum(1 for f in bm_o.faces if len(f.verts) > 4)
+        flat_tag = " [2D_FLAT_PLANE]" if (max(dx, dy, dz) > 1e-6 and min(dx, dy, dz) < 1e-4 * max(dx, dy, dz)) else ""
+        if xs:
+            bb_s = f"X=[{min(xs):+.2f},{max(xs):+.2f}] Y=[{min(ys):+.2f},{max(ys):+.2f}] Z=[{min(zs):+.2f},{max(zs):+.2f}]"
+        else:
+            bb_s = "EMPTY"
+        print(
+            f"  [{idx:2d}] {o.name:36s} V={len(bm_o.verts):7d} F={len(bm_o.faces):7d} "
+            f"b={nb:4d} nm={nnm:4d} w={nw:3d} ng={ng:3d} | {bb_s}{flat_tag}"
+        )
+        bm_o.free()
+
+
+def load_mesh_object(input_path, obj_name, all_objects=False, exclude_objects=None):
     if input_path:
         ext = os.path.splitext(input_path)[1].lower()
         if ext == ".blend":
@@ -39,11 +69,49 @@ def load_mesh_object(input_path, obj_name):
     meshes = [o for o in bpy.data.objects if o.type == "MESH"]
     if not meshes:
         raise RuntimeError("No MESH objects found in scene.")
+
+    # Apply transforms on all mesh objects first so multi-object inventory reports world coordinates
+    for o in meshes:
+        o.modifiers.clear()
+        bpy.ops.object.select_all(action="DESELECT")
+        o.select_set(True)
+        bpy.context.view_layer.objects.active = o
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+    if len(meshes) > 1:
+        _summarize_mesh_objects(meshes)
+
     if obj_name:
         obj = bpy.data.objects.get(obj_name)
         if obj is None or obj.type != "MESH":
             raise RuntimeError(f"Mesh object '{obj_name}' not found.")
         return obj
+
+    if all_objects and len(meshes) > 1:
+        excl = {x.strip() for x in (exclude_objects or "").split(",") if x.strip()}
+        kept = [o for o in meshes if o.name not in excl]
+        if not kept:
+            raise RuntimeError(f"No MESH objects left after excluding {sorted(excl)}.")
+        for o in meshes:
+            if o not in kept:
+                bpy.data.objects.remove(o, do_unlink=True)
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in kept:
+            o.select_set(True)
+        active = max(kept, key=lambda o: len(o.data.polygons))
+        bpy.context.view_layer.objects.active = active
+        if len(kept) > 1:
+            bpy.ops.object.join()
+        joined = bpy.context.view_layer.objects.active
+        joined.name = f"JOINED_{len(kept)}_OBJECTS"
+        print(f"MULTI-OBJECT MODE: Joined {len(kept)} object(s) (excluded={sorted(excl)}) for cross-object analysis.")
+        return joined
+
+    if len(meshes) > 1:
+        print(
+            f"NOTE: File contains {len(meshes)} MESH objects; diagnosing largest object only. "
+            f"Re-run with --all-objects (and optional --exclude-objects \"Text\") for cross-object connectivity & floating checks."
+        )
     return max(meshes, key=lambda o: len(o.data.polygons))
 
 
@@ -112,12 +180,7 @@ def main():
     solvers = [i.identifier for i in mod_rna.enum_items]
     print(f"BLENDER: {bpy.app.version_string} | BOOLEAN_SOLVERS: {solvers}")
 
-    obj = load_mesh_object(args.input, args.object)
-    obj.modifiers.clear()
-    bpy.ops.object.select_all(action="DESELECT")
-    obj.select_set(True)
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    obj = load_mesh_object(args.input, args.object, all_objects=args.all_objects, exclude_objects=args.exclude_objects)
 
     bm = bmesh.new()
     bm.from_mesh(obj.data)
@@ -215,8 +278,21 @@ def main():
             tags.append(f"OPEN({len(b_edges)}e, {len(loops)} loops: {l_str})")
         if pinch_cnt:
             tags.append(f"PINCH_VERTS({pinch_cnt})")
-        if vol < 0:
-            tags.append(f"FLIPPED(vol={vol:+.5f})")
+        # For closed shells, signed volume < 0 reliably detects inverted normals.
+        # For open shells (especially far off-origin), origin-referenced volume is unreliable — use centroid radial dot!
+        if not b_edges:
+            if vol < 0:
+                tags.append(f"FLIPPED(vol={vol:+.5f})")
+        else:
+            c_comp = Vector((sum(xs) / len(xs), sum(ys) / len(ys), sum(zs) / len(zs)))
+            dots = [
+                f.normal.dot((f.calc_center_median() - c_comp).normalized())
+                for f in fs
+                if (f.calc_center_median() - c_comp).length > 1e-6
+            ]
+            avg_out_dot = sum(dots) / len(dots) if dots else 0.0
+            if avg_out_dot < -0.15:
+                tags.append(f"FLIPPED(open, avg_out_dot={avg_out_dot:+.3f})")
         if curved_ngons:
             curved_ngons.sort(key=lambda x: -x[1])
             unit_lbl = "u" if raw_h > 10.0 else "mm"

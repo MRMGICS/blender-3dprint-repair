@@ -16,6 +16,7 @@ import sys
 import bpy
 import bmesh
 from mathutils import Vector
+from mathutils.kdtree import KDTree
 
 
 def _f32(x):
@@ -25,9 +26,10 @@ def _f32(x):
 def _concave_safe_triangulate_ngons(bm):
     """Triangulate >4-vert N-gons without folding across concave notches or creating chord collisions.
 
-    - Concave N-gons (reflex vertex present, e.g. circular cap notched by a boolean cylinder/thumb):
-      triangulated in vertex-disjoint batches using BEAUTY ear-clipping (dynamic pre-existing chord check),
-      so triangles never fold back coplanarly over the concave notch.
+    - Concave N-gons (reflex vertex present, e.g. circular cap notched by a boolean cylinder/thumb or
+      coplanar Z=0 bases): processed largest-first in vertex-disjoint batches using BEAUTY ear-clipping.
+      When a concave N-gon has pre-existing chord edges between its vertices, those chord edges are
+      subdivided (cuts=1) instead of falling back to poke() (which causes 180-deg coplanar foldovers!).
     - Convex N-gons: poked with a fresh center vertex (guaranteed interior, zero chord collisions).
     """
     bm.verts.index_update()
@@ -38,76 +40,78 @@ def _concave_safe_triangulate_ngons(bm):
     bm.faces.ensure_lookup_table()
     bm.normal_update()
 
-    ngons = [f for f in bm.faces if len(f.verts) > 4]
-    if not ngons:
+    total_init = sum(1 for f in bm.faces if len(f.verts) > 4)
+    if total_init == 0:
         return
 
-    concave_ngons = []
-    convex_ngons = []
-    for f in ngons:
+    def _is_concave(f):
         n = f.normal
         if n.length < 1e-9:
-            concave_ngons.append(f)
-            continue
-        n = n.normalized()
+            return True
+        nn = n.normalized()
         lvs = [lp.vert.co for lp in f.loops]
         k = len(lvs)
-        is_concave = False
         for i in range(k):
             e1 = lvs[i] - lvs[i - 1]
             e2 = lvs[(i + 1) % k] - lvs[i]
-            if e1.cross(e2).dot(n) < -1e-10:
-                is_concave = True
-                break
-        if is_concave:
-            concave_ngons.append(f)
-        else:
-            convex_ngons.append(f)
+            if e1.cross(e2).dot(nn) < -1e-10:
+                return True
+        return False
 
     concave_tri = 0
     concave_poke = 0
-    remaining = list(concave_ngons)
-    rounds = 0
-    while remaining:
-        rounds += 1
-        batch_tri = []
-        batch_poke = []
+    chord_splits = 0
+    passes = 0
+
+    # Iterative chord-breaking concave BEAUTY loop (largest-first, zero concave_poke foldovers)
+    for pass_idx in range(15):
+        ngons = sorted([f for f in bm.faces if len(f.verts) > 4], key=lambda f: -len(f.verts))
+        concave = [f for f in ngons if _is_concave(f)]
+        if not concave:
+            break
+        passes = pass_idx + 1
         used_verts = set()
-        next_rem = []
-        for f in remaining:
-            if not f.is_valid:
-                continue
+        batch_tri = []
+        chords_to_cut = set()
+        for f in concave:
             f_vset = set(f.verts)
             if f_vset & used_verts:
-                next_rem.append(f)
                 continue
             f_eset = set(f.edges)
-            has_chord = any(
-                (e not in f_eset and e.other_vert(v) in f_vset)
-                for v in f.verts
-                for e in v.link_edges
-            )
-            if not has_chord:
+            chords = [e for v in f.verts for e in v.link_edges if e not in f_eset and e.other_vert(v) in f_vset]
+            if chords:
+                chords_to_cut.update(chords)
+            else:
                 batch_tri.append(f)
                 used_verts.update(f_vset)
-            else:
-                batch_poke.append(f)
-        if batch_tri:
-            bmesh.ops.triangulate(bm, faces=batch_tri, quad_method="BEAUTY", ngon_method="BEAUTY")
-            concave_tri += len(batch_tri)
-        if batch_poke:
-            bmesh.ops.poke(bm, faces=batch_poke)
-            concave_poke += len(batch_poke)
-        if not batch_tri and not batch_poke:
-            break
-        remaining = next_rem
 
-    valid_convex = [f for f in convex_ngons if f.is_valid]
+        if chords_to_cut:
+            bmesh.ops.subdivide_edges(bm, edges=list(chords_to_cut), cuts=1)
+            chord_splits += len(chords_to_cut)
+            bm.normal_update()
+        if batch_tri:
+            valid_b = [f for f in batch_tri if f.is_valid and len(f.verts) > 4]
+            if valid_b:
+                bmesh.ops.triangulate(bm, faces=valid_b, quad_method="BEAUTY", ngon_method="BEAUTY")
+                concave_tri += len(valid_b)
+                bm.normal_update()
+        if not chords_to_cut and not batch_tri:
+            break
+
+    # Defensive fallback if any degenerate concave N-gon remained after 15 passes
+    rem_concave = [f for f in bm.faces if len(f.verts) > 4 and _is_concave(f)]
+    if rem_concave:
+        bmesh.ops.poke(bm, faces=rem_concave)
+        concave_poke += len(rem_concave)
+        bm.normal_update()
+
+    # Remaining >4-vert faces are strictly convex -> safe to poke
+    valid_convex = [f for f in bm.faces if f.is_valid and len(f.verts) > 4]
     if valid_convex:
         bmesh.ops.poke(bm, faces=valid_convex)
 
     print(
-        f"STL harden N-gons: total={len(ngons)}, rounds={rounds}, "
+        f"STL harden N-gons: total={total_init}, passes={passes}, chord_splits={chord_splits}, "
         f"concave_BEAUTY={concave_tri}, concave_poke={concave_poke}, convex_poke={len(valid_convex)}"
     )
 
@@ -179,9 +183,17 @@ def configure_mm_blend_scene(obj, target_height_mm=None, center_xy=True, ground_
 
 
 def safe_triangulate_and_stl_harden(
-    bm, nudge_m=None, area_tol=None, max_rounds=5, mark_sharp_angle_deg=35.0, unit="auto"
+    bm,
+    nudge_m=None,
+    area_tol=None,
+    max_rounds=15,
+    mark_sharp_angle_deg=35.0,
+    unit="auto",
+    min_vert_sep_mm=0.0012,
+    preserve_z0_base=True,
 ):
-    """Triangulate a 2-manifold bmesh without foldovers or chord collisions, then prevent float32 STL welding/degeneracy.
+    """Triangulate a 2-manifold bmesh without foldovers or chord collisions, prevent float32 STL
+    degeneracy and Magics implicit vertex welding (< min_vert_sep_mm), and preserve exact Z=0 grounding.
 
     Supports both native millimeter coordinates (unit='mm', default for 3D printing, H > 10) and legacy meter
     coordinates (unit='m', H <= 10). In 'auto' mode, meshes with Z height > 10.0 are treated as millimeters.
@@ -202,9 +214,13 @@ def safe_triangulate_and_stl_harden(
     else:
         raise ValueError(f"Unsupported unit '{unit}': expected 'auto', 'mm', or 'm'.")
 
+    mm_scale = 1.0 if resolved_unit == "mm" else 0.001
+    base_tol = 0.002 * mm_scale
+    grounded_z0 = bool(preserve_z0_base and zs and abs(min(zs)) < 0.5 * mm_scale)
+
     if nudge_m is None:
         if resolved_unit == "mm":
-            # Scale-adaptive micron nudge in mm (0.005mm..0.025mm = 5um..25um; exceeds Magics ~0.005-0.01mm weld tol)
+            # Scale-adaptive micron nudge in mm (0.005mm..0.025mm = 5um..25um)
             nudge = max(0.005, min(0.025, 1.5e-5 * h))
         else:
             # Legacy meter-unit nudge (5um..25um in meters)
@@ -217,10 +233,10 @@ def safe_triangulate_and_stl_harden(
 
     print(
         f"STL harden init: unit={resolved_unit} H={h:.3f}{resolved_unit} "
-        f"nudge={nudge:.6f}{resolved_unit} area_tol={area_tol:.1e}{resolved_unit}^2"
+        f"nudge={nudge:.6f}{resolved_unit} area_tol={area_tol:.1e}{resolved_unit}^2 grounded_z0={grounded_z0}"
     )
 
-    # 1. Concave-safe N-gon triangulation (vertex-disjoint BEAUTY for concave N-gons, poke for convex N-gons).
+    # 1. Concave-safe N-gon triangulation (chord-free vertex-disjoint BEAUTY for concave, poke for convex).
     _concave_safe_triangulate_ngons(bm)
     bm.verts.index_update()
     bm.edges.index_update()
@@ -266,65 +282,220 @@ def safe_triangulate_and_stl_harden(
 
     bm.normal_update()
 
-    # 3. Separate float32 vertex collisions and un-degenerate float32 sliver triangles
+    def _nudge_bad_face(f, on_base):
+        vs = list(f.verts)
+        # Preserve cyclic order (va, vb, v_opp) so (vb - va) x (v_opp - va) matches face outward normal
+        lengths = [
+            ((vs[1].co - vs[0].co).length, vs[0], vs[1], vs[2]),
+            ((vs[2].co - vs[1].co).length, vs[1], vs[2], vs[0]),
+            ((vs[0].co - vs[2].co).length, vs[2], vs[0], vs[1]),
+        ]
+        lengths.sort(key=lambda x: -x[0])
+        _, va, vb, v_opp = lengths[0]
+        edge_dir = vb.co - va.co
+        if edge_dir.length > 1e-12:
+            ed_n = edge_dir.normalized()
+            if on_base:
+                # Place v_opp strictly on the outward -Z side of va->vb (guaranteed n.z < 0 and Z == 0)
+                perp = Vector((0.0, 0.0, -1.0)).cross(ed_n)
+                if perp.length < 1e-6:
+                    perp = Vector((1.0, 0.0, 0.0))
+                perp.normalize()
+                t_proj = (v_opp.co - va.co).dot(ed_n)
+                foot = va.co + ed_n * t_proj
+                v_opp.co = Vector((foot.x + perp.x * nudge, foot.y + perp.y * nudge, 0.0))
+            else:
+                n_ref = v_opp.normal if v_opp.normal.length > 1e-6 else Vector((0, 0, 1))
+                perp = n_ref.cross(ed_n)
+                if perp.length < 1e-6:
+                    perp = ed_n.cross(Vector((1, 0, 0)) if abs(ed_n.x) < 0.9 else Vector((0, 1, 0)))
+                perp.normalize()
+                v_opp.co += perp * nudge
+        else:
+            v_opp.co += Vector((nudge, 0.0, 0.0)) if on_base else Vector((nudge, -nudge * 0.5, nudge * 0.5))
+        if grounded_z0 and v_opp.co.z < 0.0:
+            v_opp.co.z = 0.0
+
+    # 3. Separate float32 vertex collisions and un-degenerate float32 sliver triangles (preserving Z=0 base).
+    # Note: Blender BMVert.co is natively C float32, so direct Vector math matches binary STL float32 exactly
+    # while running ~12x faster than per-coordinate struct.pack/unpack; rounds >= 1 scan only dirty faces (<1ms).
+    dirty_faces = None
+    seen_onbase_sets = set()
     for rnd in range(max_rounds):
         seen = {}
         dups = []
         for v in bm.verts:
-            k = (_f32(v.co.x), _f32(v.co.y), _f32(v.co.z))
+            k = (v.co.x, v.co.y, v.co.z)
             if k in seen:
                 dups.append(v)
             else:
                 seen[k] = v
+        moved_verts = set()
         for v in dups:
+            on_base_v = grounded_z0 and v.co.z <= base_tol
             if v.link_faces:
                 c = sum((f.calc_center_median() for f in v.link_faces), Vector((0, 0, 0))) / len(v.link_faces)
                 d = c - v.co
-                v.co += (d.normalized() * nudge) if d.length > 1e-12 else Vector((nudge, nudge * 0.5, -nudge * 0.5))
+                if on_base_v:
+                    d.z = 0.0
+                delta = (d.normalized() * nudge) if d.length > 1e-12 else (
+                    Vector((nudge, 0.0, 0.0)) if on_base_v else Vector((nudge, nudge * 0.5, -nudge * 0.5))
+                )
             else:
-                v.co += Vector((nudge, nudge * 0.5, -nudge * 0.5))
+                delta = Vector((nudge, 0.0, 0.0)) if on_base_v else Vector((nudge, nudge * 0.5, -nudge * 0.5))
+            v.co += delta
+            if grounded_z0 and v.co.z < 0.0:
+                v.co.z = 0.0
+            moved_verts.add(v)
 
+        scan_faces = bm.faces if dirty_faces is None else dirty_faces
         degen_faces = []
-        for f in bm.faces:
+        zero_area_cnt = 0
+        for f in scan_faces:
             vs = f.verts
-            p0 = Vector((_f32(vs[0].co.x), _f32(vs[0].co.y), _f32(vs[0].co.z)))
-            p1 = Vector((_f32(vs[1].co.x), _f32(vs[1].co.y), _f32(vs[1].co.z)))
-            p2 = Vector((_f32(vs[2].co.x), _f32(vs[2].co.y), _f32(vs[2].co.z)))
-            if 0.5 * (p1 - p0).cross(p2 - p0).length < area_tol:
-                degen_faces.append(f)
+            p0, p1, p2 = vs[0].co, vs[1].co, vs[2].co
+            on_base = grounded_z0 and (p0.z <= base_tol and p1.z <= base_tol and p2.z <= base_tol)
+            cr = (p1 - p0).cross(p2 - p0)
+            is_zero = (0.5 * cr.length < area_tol)
+            if is_zero:
+                zero_area_cnt += 1
+                degen_faces.append((f, on_base))
+            elif on_base and cr.z >= 0.0:
+                degen_faces.append((f, True))
 
-        for f in degen_faces:
-            vs = list(f.verts)
-            lengths = [
-                ((vs[1].co - vs[0].co).length, vs[0], vs[1], vs[2]),
-                ((vs[2].co - vs[1].co).length, vs[1], vs[2], vs[0]),
-                ((vs[0].co - vs[2].co).length, vs[2], vs[0], vs[1]),
-            ]
-            lengths.sort(key=lambda x: -x[0])
-            _, va, vb, v_opp = lengths[0]
-            edge_dir = vb.co - va.co
-            if edge_dir.length > 1e-12:
-                edge_dir.normalize()
-                n_ref = v_opp.normal if v_opp.normal.length > 1e-6 else Vector((0, 0, 1))
-                perp = edge_dir.cross(n_ref)
-                if perp.length < 1e-6:
-                    perp = edge_dir.cross(Vector((1, 0, 0)) if abs(edge_dir.x) < 0.9 else Vector((0, 1, 0)))
-                perp.normalize()
-                v_opp.co += perp * nudge
-            else:
-                v_opp.co += Vector((nudge, -nudge * 0.5, nudge * 0.5))
+        # Guard against microscopic adjacent Z=0 slivers oscillating (any period) once zero_area_cnt == 0
+        if len(dups) == 0 and zero_area_cnt == 0 and len(degen_faces) > 0:
+            cur_ids = frozenset(f.index for f, _ in degen_faces)
+            if cur_ids in seen_onbase_sets:
+                print(
+                    f"STL harden round {rnd}: dup32=0, zero32=0; stopping early on "
+                    f"{len(degen_faces)} non-degenerate oscillating micro Z=0 face(s)"
+                )
+                break
+            seen_onbase_sets.add(cur_ids)
+        else:
+            seen_onbase_sets.clear()
+
+        for f, on_base in degen_faces:
+            _nudge_bad_face(f, on_base)
+            moved_verts.update(f.verts)
 
         print(f"STL harden round {rnd}: dup32_nudged={len(dups)}, degen32_nudged={len(degen_faces)}")
         if len(dups) == 0 and len(degen_faces) == 0:
             break
+        dirty_faces = {lf for v in moved_verts for lf in v.link_faces}
+
+    # 3B. Fast Magics-safe proximity separation (< min_vert_sep_mm) + Z=0 base grounding lock
+    # Prevents Materialise Magics' ~0.00003-0.0005mm STL import vertex welding from creating noise shells.
+    clamped_verts = set()
+    if grounded_z0:
+        for v in bm.verts:
+            if v.co.z < 0.0:
+                v.co.z = 0.0
+                clamped_verts.add(v)
+
+    if min_vert_sep_mm and min_vert_sep_mm > 0.0:
+        min_sep = float(min_vert_sep_mm) * mm_scale
+        target_sep = min_sep * 1.35
+        min_step = min_sep * 0.25
+        need_kdtree = True
+        kd_builds = 0
+        dirty_prox_faces = {lf for v in clamped_verts for lf in v.link_faces}
+        seen_prox_sets = set()
+        for rnd in range(max_rounds):
+            close_pairs = []
+            moved_prox = set()
+            if need_kdtree:
+                bm.verts.ensure_lookup_table()
+                bm.normal_update()
+                kd = KDTree(len(bm.verts))
+                for idx_v, v in enumerate(bm.verts):
+                    kd.insert(v.co, idx_v)
+                kd.balance()
+                kd_builds += 1
+                for idx_v, v in enumerate(bm.verts):
+                    for _, j, dist in kd.find_range(v.co, min_sep):
+                        if j > idx_v:
+                            close_pairs.append((idx_v, j, dist))
+                if not close_pairs:
+                    # Skip rebuilding full 800k+ KDTree on subsequent pure bad-face cleanup rounds!
+                    need_kdtree = False
+                else:
+                    for i, j, dist in close_pairs:
+                        vi = bm.verts[i]
+                        vj = bm.verts[j]
+                        d = vi.co - vj.co
+                        if d.length > 1e-12:
+                            dir_v = d.normalized()
+                        elif vi.normal.length > 1e-6:
+                            dir_v = vi.normal.normalized()
+                        else:
+                            dir_v = Vector((1.0, 0.3, 0.2)).normalized()
+                        step = max(0.5 * (target_sep - d.length), min_step)
+                        di = dir_v * step
+                        dj = -dir_v * step
+                        if grounded_z0 and vi.co.z <= base_tol:
+                            di.z = 0.0
+                            if di.length < 1e-12:
+                                di = Vector((step, 0.0, 0.0))
+                        if grounded_z0 and vj.co.z <= base_tol:
+                            dj.z = 0.0
+                            if dj.length < 1e-12:
+                                dj = Vector((-step, 0.0, 0.0))
+                        vi.co += di
+                        vj.co += dj
+                        if grounded_z0 and vi.co.z < 0.0:
+                            vi.co.z = 0.0
+                        if grounded_z0 and vj.co.z < 0.0:
+                            vj.co.z = 0.0
+                        moved_prox.add(vi)
+                        moved_prox.add(vj)
+
+            if moved_prox:
+                dirty_prox_faces.update(lf for v in moved_prox for lf in v.link_faces)
+
+            bad_faces = []
+            prox_zero_cnt = 0
+            for f in dirty_prox_faces:
+                vs = f.verts
+                p0, p1, p2 = vs[0].co, vs[1].co, vs[2].co
+                on_base = grounded_z0 and (p0.z <= base_tol and p1.z <= base_tol and p2.z <= base_tol)
+                cr = (p1 - p0).cross(p2 - p0)
+                if 0.5 * cr.length < area_tol:
+                    prox_zero_cnt += 1
+                    bad_faces.append((f, on_base))
+                elif on_base and cr.z >= 0.0:
+                    bad_faces.append((f, True))
+
+            if not close_pairs and prox_zero_cnt == 0 and bad_faces:
+                cur_ids = frozenset(f.index for f, _ in bad_faces)
+                if cur_ids in seen_prox_sets:
+                    break
+                seen_prox_sets.add(cur_ids)
+            else:
+                seen_prox_sets.clear()
+
+            next_dirty = set()
+            for f, on_base in bad_faces:
+                _nudge_bad_face(f, on_base)
+                next_dirty.update(lf for v in f.verts for lf in v.link_faces)
+
+            if close_pairs or bad_faces:
+                print(
+                    f"Magics proximity/ground round {rnd}: close_pairs(<{min_vert_sep_mm}mm)={len(close_pairs)}, "
+                    f"bad_faces={len(bad_faces)} (kd_builds={kd_builds})"
+                )
+            if not close_pairs and not bad_faces:
+                break
+            dirty_prox_faces = next_dirty
 
     bm.normal_update()
 
-    # Final strict audit
+    # Final strict audit (direct C float32 coordinates)
     seen = {}
     dup32 = 0
     for v in bm.verts:
-        k = (_f32(v.co.x), _f32(v.co.y), _f32(v.co.z))
+        k = (v.co.x, v.co.y, v.co.z)
         if k in seen:
             dup32 += 1
         else:
@@ -334,19 +505,19 @@ def safe_triangulate_and_stl_harden(
     vol = 0.0
     for f in bm.faces:
         vs = f.verts
-        p0 = Vector((_f32(vs[0].co.x), _f32(vs[0].co.y), _f32(vs[0].co.z)))
-        p1 = Vector((_f32(vs[1].co.x), _f32(vs[1].co.y), _f32(vs[1].co.z)))
-        p2 = Vector((_f32(vs[2].co.x), _f32(vs[2].co.y), _f32(vs[2].co.z)))
+        p0, p1, p2 = vs[0].co, vs[1].co, vs[2].co
         if 0.5 * (p1 - p0).cross(p2 - p0).length < area_tol:
             zero32 += 1
-        vol += vs[0].co.dot(vs[1].co.cross(vs[2].co)) / 6.0
+        vol += p0.dot(p1.cross(p2)) / 6.0
 
     b_cnt = sum(1 for e in bm.edges if e.is_boundary)
     nm_cnt = sum(1 for e in bm.edges if not e.is_manifold)
     w_cnt = sum(1 for e in bm.edges if e.is_wire)
+    min_z_out = min(v.co.z for v in bm.verts) if bm.verts else 0.0
     print(
         f"Hardened bmesh ({resolved_unit}): V={len(bm.verts)} F={len(bm.faces)} "
-        f"b={b_cnt} nm={nm_cnt} w={w_cnt} dup32={dup32} zero32={zero32} vol={vol:.6f}{resolved_unit}^3"
+        f"b={b_cnt} nm={nm_cnt} w={w_cnt} dup32={dup32} zero32={zero32} "
+        f"min_z={min_z_out:.6f}{resolved_unit} vol={vol:.6f}{resolved_unit}^3"
     )
     assert b_cnt == 0 and nm_cnt == 0 and w_cnt == 0 and dup32 == 0 and zero32 == 0 and vol > 0
 
@@ -356,7 +527,7 @@ def safe_triangulate_and_stl_harden(
         for e in bm.edges:
             e.smooth = (e.calc_face_angle(0.0) <= sharp_rad)
 
-    return {"verts": len(bm.verts), "faces": len(bm.faces), "vol": vol, "unit": resolved_unit}
+    return {"verts": len(bm.verts), "faces": len(bm.faces), "vol": vol, "unit": resolved_unit, "min_z": min_z_out}
 
 
 def _load_mesh_into_ui_scene(input_path, obj_name=None):
@@ -459,6 +630,7 @@ def _main():
     obj.data.update()
 
     if args.output_blend:
+        bpy.context.preferences.filepaths.save_version = 0
         bpy.ops.wm.save_as_mainfile(filepath=args.output_blend)
         print(f"Saved BLEND: {args.output_blend} ({os.path.getsize(args.output_blend)} bytes)")
 

@@ -12,6 +12,7 @@ Usage (Fast On-Demand Macro Close-Ups — Smooth + Flat Bambu view, coordinates 
         --closeup "pole_cap=6.5,376.8,504.5,160"
 """
 import argparse
+import math
 import os
 import re
 import sys
@@ -20,6 +21,7 @@ import bpy
 import bmesh
 import mathutils
 from mathutils import Vector
+from mathutils.kdtree import KDTree
 
 
 def parse_args():
@@ -47,6 +49,26 @@ def parse_args():
         "--allow-foldovers",
         action="store_true",
         help="Warn instead of hard-failing if Gate 1B detects major coplanar 180-deg foldover edges.",
+    )
+    p.add_argument(
+        "--allow-cavities",
+        action="store_true",
+        help="Warn instead of hard-failing if Gate 1C detects a large narrow enclosed internal cavity.",
+    )
+    p.add_argument(
+        "--join-orig-objects",
+        action="store_true",
+        help="Join all MESH objects in --orig (except --exclude-orig-objects) for multi-object OBJ/BLEND comparison.",
+    )
+    p.add_argument(
+        "--exclude-orig-objects",
+        default="",
+        help="Comma-separated object names to exclude from --orig when --join-orig-objects is set (e.g. 'Text').",
+    )
+    p.add_argument(
+        "--check-self-inter",
+        action="store_true",
+        help="Run optional read-only non-adjacent self-intersection diagnostic (useful before Materialise Magics / SLA).",
     )
     p.add_argument(
         "--closeup",
@@ -198,23 +220,76 @@ def point_camera_at(cam_obj, target_pt):
     cam_obj.rotation_euler = direction.to_track_quat("-Z", "Y").to_euler()
 
 
-def load_orig_mesh_data(orig_path):
+def _finalize_orig_meshes(mesh_objs, join_all=False, exclude_names=None):
+    """Select largest mesh or join all non-excluded meshes (stripping wire edges) as original reference."""
+    if not mesh_objs:
+        raise RuntimeError("No MESH objects found in --orig.")
+    excl = {x.strip() for x in (exclude_names or "").split(",") if x.strip()}
+    if join_all and len(mesh_objs) > 1:
+        kept = [o for o in mesh_objs if o.name not in excl]
+        if not kept:
+            raise RuntimeError(f"No MESH objects left in --orig after excluding {sorted(excl)}.")
+        for o in mesh_objs:
+            if o not in kept:
+                bpy.data.objects.remove(o, do_unlink=True)
+        for o in kept:
+            o.modifiers.clear()
+            bpy.ops.object.select_all(action="DESELECT")
+            o.select_set(True)
+            bpy.context.view_layer.objects.active = o
+            bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+        bpy.ops.object.select_all(action="DESELECT")
+        for o in kept:
+            o.select_set(True)
+        active = max(kept, key=lambda o: len(o.data.polygons))
+        bpy.context.view_layer.objects.active = active
+        if len(kept) > 1:
+            bpy.ops.object.join()
+        obj = bpy.context.view_layer.objects.active
+        # Strip wire edges so component counting matches solid faces cleanly
+        bm_tmp = bmesh.new()
+        bm_tmp.from_mesh(obj.data)
+        wires = [e for e in bm_tmp.edges if e.is_wire]
+        if wires:
+            bmesh.ops.delete(bm_tmp, geom=wires, context="EDGES")
+        orphs = [v for v in bm_tmp.verts if len(v.link_faces) == 0]
+        if orphs:
+            bmesh.ops.delete(bm_tmp, geom=orphs, context="VERTS")
+        bm_tmp.to_mesh(obj.data)
+        bm_tmp.free()
+        obj.data.update()
+        print(f"ORIG MULTI-OBJECT: Joined {len(kept)} object(s) (excluded={sorted(excl)}).")
+        return obj
+
+    obj = max(mesh_objs, key=lambda o: len(o.data.polygons))
+    if len(mesh_objs) > 1:
+        print(
+            f"NOTE: --orig has {len(mesh_objs)} MESH objects; using largest '{obj.name}'. "
+            f"Pass --join-orig-objects (and optional --exclude-orig-objects \"Text\") to compare all body parts."
+        )
+    for o in mesh_objs:
+        if o != obj:
+            bpy.data.objects.remove(o, do_unlink=True)
+    obj.modifiers.clear()
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    return obj
+
+
+def load_orig_mesh_data(orig_path, join_all=False, exclude_names=None):
     ext = os.path.splitext(orig_path)[1].lower()
     if ext == ".blend":
         with bpy.data.libraries.load(orig_path, link=False) as (df, dt):
             dt.objects = list(df.objects)
         mesh_objs = [o for o in dt.objects if o is not None and o.type == "MESH"]
-        obj = max(mesh_objs, key=lambda o: len(o.data.polygons))
-        bpy.context.scene.collection.objects.link(obj)
+        for o in mesh_objs:
+            bpy.context.scene.collection.objects.link(o)
         for o in dt.objects:
-            if o is not None and o != obj:
+            if o is not None and o.type != "MESH":
                 bpy.data.objects.remove(o, do_unlink=True)
-        obj.modifiers.clear()
-        bpy.ops.object.select_all(action="DESELECT")
-        obj.select_set(True)
-        bpy.context.view_layer.objects.active = obj
-        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
-        return obj
+        return _finalize_orig_meshes(mesh_objs, join_all=join_all, exclude_names=exclude_names)
     before_objs = set(bpy.data.objects)
     if ext == ".obj":
         bpy.ops.wm.obj_import(filepath=orig_path)
@@ -223,15 +298,7 @@ def load_orig_mesh_data(orig_path):
     else:
         raise ValueError(f"Unsupported orig format: {ext}")
     new_meshes = [o for o in bpy.data.objects if o not in before_objs and o.type == "MESH"]
-    obj = max(new_meshes, key=lambda o: len(o.data.polygons))
-    for o in new_meshes:
-        if o != obj:
-            bpy.data.objects.remove(o, do_unlink=True)
-    bpy.ops.object.select_all(action="DESELECT")
-    obj.select_set(True)
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
-    return obj
+    return _finalize_orig_meshes(new_meshes, join_all=join_all, exclude_names=exclude_names)
 
 
 def align_orig_to_repaired_bbox(orig_obj, r_cx, r_cy, r_minz, r_h):
@@ -284,7 +351,9 @@ def run_closeup_only(args):
 
     orig_obj = None
     if args.closeup_compare and args.orig:
-        orig_obj = load_orig_mesh_data(args.orig)
+        orig_obj = load_orig_mesh_data(
+            args.orig, join_all=args.join_orig_objects, exclude_names=args.exclude_orig_objects
+        )
         align_orig_to_repaired_bbox(orig_obj, r_cx, r_cy, r_minz, r_h)
 
     scene = bpy.context.scene
@@ -342,6 +411,7 @@ def main():
     b_edges = sum(1 for e in bm_rep.edges if e.is_boundary)
     nm_edges = sum(1 for e in bm_rep.edges if not e.is_manifold)
     w_edges = sum(1 for e in bm_rep.edges if e.is_wire)
+    nm_verts = sum(1 for v in bm_rep.verts if not v.is_manifold)
 
     vis = [False] * len(bm_rep.faces)
     comps = 0
@@ -385,11 +455,12 @@ def main():
 
     print(
         f"GATE 1 (STL, unit={stl_unit}): V={len(bm_rep.verts)} E={len(bm_rep.edges)} F={len(bm_rep.faces)} | "
-        f"boundary={b_edges} non_manifold={nm_edges} wire={w_edges} comps={comps} vol={vol:.6f}{stl_unit}^3 "
-        f"dim=({dim_x_mm:.2f}, {dim_y_mm:.2f}, {r_h_mm:.2f})mm Z=[{r_minz_mm:.2f},{r_maxz_mm:.2f}]mm"
+        f"boundary={b_edges} non_manifold={nm_edges} nm_verts={nm_verts} wire={w_edges} comps={comps} "
+        f"vol={vol:.6f}{stl_unit}^3 dim=({dim_x_mm:.2f}, {dim_y_mm:.2f}, {r_h_mm:.2f})mm Z=[{r_minz_mm:.2f},{r_maxz_mm:.2f}]mm"
     )
     assert b_edges == 0, f"GATE 1 FAILED: boundary={b_edges}"
     assert nm_edges == 0, f"GATE 1 FAILED: non_manifold={nm_edges}"
+    assert nm_verts == 0, f"GATE 1 FAILED: non_manifold_verts={nm_verts}"
     assert w_edges == 0, f"GATE 1 FAILED: wire={w_edges}"
     assert comps == 1, f"GATE 1 FAILED: comps={comps}"
     assert vol > 0, f"GATE 1 FAILED: vol={vol}"
@@ -474,13 +545,30 @@ def main():
                     max_sliver_ar = ar
                     top_sliver = (ar, emax, f.calc_center_median().copy(), f.normal.copy())
 
+    # Magics implicit-weld proximity audit (< 0.001 mm vertex pairs)
+    kd_rep = KDTree(len(bm_rep.verts))
+    for i_v, v in enumerate(bm_rep.verts):
+        kd_rep.insert(v.co, i_v)
+    kd_rep.balance()
+    tol_1um = 0.001 / coord_to_mm
+    pairs_1um = 0
+    for i_v, v in enumerate(bm_rep.verts):
+        for _, j_v, _ in kd_rep.find_range(v.co, tol_1um):
+            if j_v > i_v:
+                pairs_1um += 1
+
     print(
         f"GATE 1B (FOLDOVER & SLIVER, scale_f={scale_f:.2f}): "
         f"coplanar_foldovers={len(foldovers)} (major={len(major_foldovers)}, "
         f"thresh L>{fold_major_len:.1f}mm or A>{fold_major_area:.2f}mm2) | "
         f"extreme_slivers(AR>5000, L>{sliver_min_len:.1f}mm)={extreme_slivers} (max_AR={max_sliver_ar:.1f}) | "
-        f"edges<0.01mm={micro_edges_001mm}"
+        f"edges<0.01mm={micro_edges_001mm} | pairs<0.001mm={pairs_1um}"
     )
+    if pairs_1um > 0:
+        print(
+            f"  WARNING (Magics Weld Safety): {pairs_1um} vertex pair(s) closer than 0.001mm! "
+            f"Materialise Magics may weld them into a noise shell on import; harden with updated stl_harden.py."
+        )
     for max_a, min_a, elen, dot, sd1, pt, _ in foldovers[:8]:
         tag = "MAJOR_FOLDOVER" if (elen > fold_major_len or max_a > fold_major_area) else "minor_foldover"
         print(
@@ -491,7 +579,9 @@ def main():
     allowed_dropped = {int(x.strip()) for x in args.allow_dropped.split(",") if x.strip()}
 
     # Load original model and split components first so dropped outlier debris cannot skew bbox alignment
-    orig_obj = load_orig_mesh_data(args.orig)
+    orig_obj = load_orig_mesh_data(
+        args.orig, join_all=args.join_orig_objects, exclude_names=args.exclude_orig_objects
+    )
     bm_orig = bmesh.new()
     bm_orig.from_mesh(orig_obj.data)
     bm_orig.verts.index_update()
@@ -548,6 +638,121 @@ def main():
 
     bvh_rep = mathutils.bvhtree.BVHTree.FromBMesh(bm_rep)
     bvh_orig = mathutils.bvhtree.BVHTree.FromBMesh(bm_orig)
+
+    # Gate 1C: Enclosed Narrow Internal Cavity Scan (Z-ray grid reusing bvh_rep, < 0.5s)
+    # Catches semi-enclosed internal air pockets (e.g. hollow gap between hat dome and head connected by a hairline slit)
+    # that stay part of comps=1 yet trigger "unsupported overhang" warnings and stringing in Bambu Studio!
+    grid_step_mm = max(4.0, min(15.0, 0.02 * r_h_mm))
+    grid_step = grid_step_mm / coord_to_mm
+    cell_area_mm2 = grid_step_mm * grid_step_mm
+    cav_max_gap_mm = 12.0 * max(1.0, scale_f)
+    cav_warn_area_mm2 = max(250.0, 600.0 * scale_f)
+    ray_step = 0.002 / coord_to_mm
+    horiz_dirs = [Vector((math.cos(2.0 * math.pi * k / 12.0), math.sin(2.0 * math.pi * k / 12.0), 0.0)) for k in range(12)]
+
+    x_min_r, x_max_r = min(rxs), max(rxs)
+    y_min_r, y_max_r = min(rys), max(rys)
+    nx_g = max(1, int((x_max_r - x_min_r) / grid_step))
+    ny_g = max(1, int((y_max_r - y_min_r) / grid_step))
+
+    # Map (ix, iy, band_idx) -> (z0_mm, z1_mm, gap_mm, x_mm, y_mm) for 360-deg boxed narrow cavities
+    boxed_cells = {}
+    for ix in range(nx_g + 1):
+        gx = x_min_r + ix * grid_step
+        for iy in range(ny_g + 1):
+            gy = y_min_r + iy * grid_step
+            hits = []
+            p = Vector((gx, gy, r_minz - 1.0 / coord_to_mm))
+            up_d = Vector((0.0, 0.0, 1.0))
+            for _ in range(20):
+                loc, hn, _, _ = bvh_rep.ray_cast(p + up_d * ray_step, up_d)
+                if loc is None:
+                    break
+                hits.append((loc.z, hn.z > 0.0))
+                p = loc
+            for k in range(len(hits) - 1):
+                z0, up0 = hits[k]
+                z1, up1 = hits[k + 1]
+                if up0 and not up1:
+                    gap_mm = (z1 - z0) * coord_to_mm
+                    if 0.05 < gap_mm < cav_max_gap_mm:
+                        mid = Vector((gx, gy, 0.5 * (z0 + z1)))
+                        if all(bvh_rep.ray_cast(mid, hd)[0] is not None for hd in horiz_dirs):
+                            band = int(((z0 - r_minz) * coord_to_mm) // 20.0)
+                            boxed_cells[(ix, iy, band)] = (
+                                (z0 - r_minz) * coord_to_mm,
+                                (z1 - r_minz) * coord_to_mm,
+                                gap_mm,
+                                gx * coord_to_mm,
+                                gy * coord_to_mm,
+                            )
+
+    # Group contiguous 4-connected boxed cavity cells (within +/-1 Z band) into distinct cavity clusters
+    vis_c = set()
+    cavity_clusters = []
+    for key in boxed_cells:
+        if key in vis_c:
+            continue
+        q = deque([key])
+        vis_c.add(key)
+        cl = []
+        while q:
+            cx_i, cy_i, cb = q.popleft()
+            cl.append(boxed_cells[(cx_i, cy_i, cb)])
+            for dx_i, dy_i in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                for db in (-1, 0, 1):
+                    nk = (cx_i + dx_i, cy_i + dy_i, cb + db)
+                    if nk in boxed_cells and nk not in vis_c:
+                        vis_c.add(nk)
+                        q.append(nk)
+        area_est = len(cl) * cell_area_mm2
+        cavity_clusters.append((area_est, cl))
+    cavity_clusters.sort(key=lambda x: -x[0])
+    major_cavities = [c for c in cavity_clusters if c[0] >= cav_warn_area_mm2]
+
+    print(
+        f"GATE 1C (INTERNAL CAVITY SCAN, step={grid_step_mm:.1f}mm, max_gap<{cav_max_gap_mm:.1f}mm): "
+        f"boxed_clusters={len(cavity_clusters)} (major>={cav_warn_area_mm2:.0f}mm2: {len(major_cavities)})"
+    )
+    for area_est, cl in cavity_clusters[:5]:
+        z0s = [t[0] for t in cl]
+        z1s = [t[1] for t in cl]
+        ghs = [t[2] for t in cl]
+        xs_c = [t[3] for t in cl]
+        ys_c = [t[4] for t in cl]
+        tag = "MAJOR_CAVITY" if area_est >= cav_warn_area_mm2 else "minor_cavity"
+        print(
+            f"  {tag}: area~{area_est:6.0f}mm2 | Z=[{min(z0s):.1f},{max(z1s):.1f}]mm "
+            f"(layer~{int(min(z0s)/0.2)+1}-{int(max(z1s)/0.2)+1}) | gap_h=[{min(ghs):.2f},{max(ghs):.2f}]mm | "
+            f"X=[{min(xs_c):.0f},{max(xs_c):.0f}] Y=[{min(ys_c):.0f},{max(ys_c):.0f}]mm"
+        )
+
+    # Optional read-only self-intersection report (for Materialise Magics / SLA awareness; never hard-fails)
+    if args.check_self_inter:
+        raw_ov = bvh_rep.overlap(bvh_rep)
+        si_pairs = 0
+        si_faces = set()
+        for fi, fj in raw_ov:
+            if fi >= fj:
+                continue
+            if set(bm_rep.faces[fi].verts) & set(bm_rep.faces[fj].verts):
+                continue
+            si_pairs += 1
+            si_faces.add(fi)
+            si_faces.add(fj)
+        print(f"SELF-INTERSECTION AUDIT (informational): non_adj_pairs={si_pairs}, affected_faces={len(si_faces)}")
+        if si_faces:
+            bins = {}
+            for fi in si_faces:
+                c = bm_rep.faces[fi].calc_center_median()
+                bk = (
+                    round((c.x * coord_to_mm) / 10.0) * 10,
+                    round((c.y * coord_to_mm) / 10.0) * 10,
+                    round(((c.z - r_minz) * coord_to_mm) / 10.0) * 10,
+                )
+                bins[bk] = bins.get(bk, 0) + 1
+            for bk, cnt in sorted(bins.items(), key=lambda x: -x[1])[:5]:
+                print(f"  cluster~{bk}mm: {cnt} faces")
 
     # Scale-adaptive QA tolerances for exhibition models (0.3m .. 2.0m+)
     match_tol_mm = 1.5 * scale_f
@@ -800,6 +1005,18 @@ def main():
             f"(worst: L={top[2]:.2f}mm, A={top[0]:.2f}mm2 @ {tuple(round(c,3) for c in top[5])}). "
             f"Inspect qa_foldover_flat.png! Usually caused by blind poke() on a concave boolean N-gon; "
             f"use updated stl_harden.py concave-safe N-gon triangulation (or pass --allow-foldovers if visually confirmed benign)."
+        )
+
+    if major_cavities and not args.allow_cavities:
+        top_area, top_cl = major_cavities[0]
+        z0s = [t[0] for t in top_cl]
+        z1s = [t[1] for t in top_cl]
+        raise AssertionError(
+            f"GATE 1C FAILED — {len(major_cavities)} large narrow enclosed internal cavity cluster(s) detected "
+            f"(worst: area~{top_area:.0f}mm2 @ Z=[{min(z0s):.1f},{max(z1s):.1f}]mm). "
+            f"Such trapped air pockets cause unsupported-overhang warnings and stringing in Bambu Studio! "
+            f"Plug open shell caps inward/downward into the solid host core instead of recessing away from the host "
+            f"(or pass --allow-cavities if an intentional hollow chamber)."
         )
 
 
