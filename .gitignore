@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.blend1
+*.blend2
+.DS_Store
+Thumbs.db
+qa_out/
+scratch/

@@ -1,0 +1,150 @@
+---
+name: blender-3dprint-repair
+description: >-
+  End-to-end Blender headless workflow for diagnosing, surgically repairing, and verifying 3D models
+  (.obj/.stl/.blend) into 100% watertight, manifold, staircase-free 3D-printable meshes.
+  Use whenever the user asks to fix/repair/inspect a 3D model for 3D printing (3D打印模型修复、补洞、
+  封闭水密、非流形修复、法线反转、消除锯齿、面错乱修复、OBJ/STL/BLEND 可打印检查或修复前后对比),
+  or troubleshoots Blender import scale/origin/visibility and Voxel Remesh artifacts.
+---
+
+# Blender 3D Print Model Repair Workflow
+
+Turn messy multi-part or high-poly `.obj` / `.stl` / `.blend` meshes into a **single watertight, manifold, smooth, staircase-free 3D-printable solid** using Blender 4.5+/5.x headless Python scripts and automated geometric + visual QA gates.
+
+## Core Principles
+
+1. **Target Domain & Single-Object Scope**: Optimized for **exhibition & mall display sculptures (展览展示 / 商场美陈)** ranging from **`300 mm` to `2000+ mm` (`0.3 m – 2.0 m+`)**, operating on **single-object** models whose internal parts may consist of multiple disconnected face shells.
+2. **Native Millimeter Standard (Default for `.blend` AND `.stl`)**:
+   - **Always work and export in native millimeters (`1 Blender unit = 1 mm`, e.g., `Z = 0.0 .. 1450.0`)** with Blender `unit_settings` set to `METRIC` / `MILLIMETERS` / `scale_length = 0.001` via `configure_mm_blend_scene()` from `scripts/stl_harden.py`.
+   - **Why**: STL carries no unit metadata; Materialise Magics misreads meter-scale numbers (e.g., `1.45`) as **inches (`1.45 × 25.4 = 36.83 mm`)**, shrinking a 1.45 m statue ~40× and triggering default import vertex welding (`0.005–0.01 mm`) that crushes dense folds into hundreds of noise shells and bad edges! Storing native mm in BOTH `.blend` and `.stl` guarantees zero popups in Magics & Bambu Studio, and ensures manual Blender `File → Export → STL` (default `Scale = 1.0`) also outputs exact 1:1 mm.
+3. **Never overwrite source files**: Always write outputs to new files (e.g., `<name>-已修复-<height_mm>mm.blend` and `.stl`). Put all temporary scripts and verification renders in the conversation's `scratch/` directory, never inside the user's model folder.
+4. **Strict Surface Quality — NEVER Decimate & NEVER Wrap/Voxel-Remesh**:
+   - **Never decimate (`DECIMATE`)**: Exhibition/display prints require ultra-smooth curved surfaces for sanding/painting at meter scale; reducing polygon count degrades surface smoothness and visual quality.
+   - **Never run whole-model Voxel Remesh or Wrap Remesh**: Wrapping/voxelizing coarsens crisp details, creates staircasing, hollows flipped shells, and ruins smooth curves. Always split into connected face components, fix only broken parts surgically, and fuse with Blender's `MANIFOLD` Boolean solver.
+5. **Scale-Proportional Geometry Parameters (`H`-Adaptive in mm)**: Never hardcode fixed depths/thicknesses for a single model size. Scale all extrusion depths, solidify thicknesses, grid steps, and QA tolerances proportionally to target model height `H` (in **millimeters**, e.g., `350 mm – 2000+ mm`) so a `350 mm` maquette and a `1800 mm` display statue are both safe (never poking through opposite walls!).
+6. **Never trust a single metric or matte render alone**: Run all 4 automated QA gates (STL re-import watertightness + native-mm guard + Gate 1B coplanar foldover check, hard-asserting forward anti-missing-part BVH with explicit `--allow-dropped` junk whitelisting, reverse anti-webbing/protrusion BVH, and two-stage omnidirectional + glossy MatCap + on-demand macro visual review) before delivering.
+
+---
+
+## Phase 0: Intake, Native-mm Normalization & Viewport Setup
+
+Before repairing, confirm two user preferences (if not already stated):
+- **Target print height** (expressed in mm or m, converted to native **mm**, e.g., `1450 mm` / `1.45 m`, `350 mm` / `0.35 m`) and **desired export formats** (default: native-mm `.blend` + native-mm binary `.stl`).
+
+Common Blender import & mm-unit traps to handle automatically (or explain if the user is operating UI):
+- **OBJ must be Imported, not Opened**: `File → Import → Wavefront (.obj)` (`bpy.ops.wm.obj_import`), not `File → Open` (`.blend` only).
+- **Invisible / clipped model at native mm scale**: Blender's default 3D viewport has `clip_end = 1000` units, which clips any `>1000 mm` (`>1 m`) sculpture! Always build the final `.blend` inside a factory UI scene (`read_factory_settings(use_empty=False)` with default `Cube`/`Camera`/`Light` removed) and call `configure_mm_blend_scene(obj, target_height_mm=H)` from `scripts/stl_harden.py` — it automatically sets `METRIC / MILLIMETERS / scale_length=0.001`, sets `clip_start = 1.0`, `clip_end >= 100000.0`, `overlay.grid_scale = 0.001`, and frames the full sculpture centered in all `VIEW_3D` workspaces!
+- **Standard final normalization**: Uniformly scale to exact target Z height in **native mm** (e.g., `1450.0`), center X/Y at `0`, seat feet/base flat on `Z = 0` (build-plate ready), and apply all transforms (`location=(0,0,0), rotation=(0,0,0), scale=(1,1,1)`).
+
+Locate the Blender CLI (e.g., `blender` on `PATH`; on Windows `C:\Program Files\Blender Foundation\Blender <version>\blender.exe` or running `Get-Process blender`; on macOS `/Applications/Blender.app/Contents/MacOS/Blender`). Always check `BOOLEAN_SOLVERS` includes `'MANIFOLD'` (Blender 4.5+/5.x).
+
+---
+
+## Phase 1: Automated Read-Only Topology Diagnosis
+
+Run the reusable diagnostic script [scripts/diagnose_mesh.py](./scripts/diagnose_mesh.py) first (writes zero files):
+
+```powershell
+& "<blender>" --background --python-exit-code 1 --python "<skill_dir>/scripts/diagnose_mesh.py" -- --input "<model_path>"
+```
+
+Review the component table it prints to classify every defect upfront:
+- **`nm>2` edges (>2 faces sharing an edge)**: Usually an internal lining flap creating a T-junction along a seam.
+- **Open boundary loops (`boundary > 0`)**: Note loop diameter, Z-span (wavy vs planar), and boundary vertex degrees (`deg > 2` = bowtie pinch vertices!).
+- **Inverted shells (`vol < 0`)**: Flipped normals that cause holes in Voxel Remesh and outward explosions under inward Solidify.
+- **High-curvature N-gons (`verts >= 20`, `max_dev_from_plane > 2 mm`)**: Curved lenses/visors that become ugly flat triangular facets on triangulation/STL export.
+- **Floating components (`FLOATING: min_dist > 0.1 mm`)**: Eyes, buttons, or badges hovering just off the main body that WILL be deleted by post-union single-shell cleanup unless rooted first!
+- **Low-poly visible parts (`20 < F <= 500`)**: Faceted accessories (tails, straps) that benefit from Catmull-Clark subdivision.
+- **Tiny open stray fragments (`F <= 20` and `boundary > 0`)**: Debris safe to drop after verifying location.
+
+---
+
+## Phase 2: Scale-Proportional Per-Component Surgical Repair Matrix (`H` in mm)
+
+Let `H` be the model's height in **native millimeters** (normalize to target `H ∈ [300, 2000+]` mm first in Phase 0, and **always clamp any inward extrusion/solidify thickness to `<= 30%` of the host part's local thickness** so small `300–500 mm` models never pierce opposite walls!):
+
+| Defect Pattern | Do NOT Do | Surgical Fix (`H`-Proportional, `H` in mm) |
+| :--- | :--- | :--- |
+| **`nm>2` 3-face T-junction** (e.g., inner lining flap on jacket hem) | Split continuous outer shell into separate pieces or voxel-remesh a rim | Partition across `len(e.link_faces) == 2`; **delete ONLY the small internal lining flap**, keeping the exterior shell continuous (`nm>2` drops to `0`) |
+| **Wavy/sloping large open loop** (e.g., jacket bottom hem above crotch) | Flat `triangle_fill` directly across the hem (creates stretched webbing between legs!) | **Inward-upward recess cap**: `extrude_edge_only`, scale inward (`~0.65×`) and shift up inside the torso above the crotch (`~0.08 * H` above loop top, or seated cleanly inside pelvis solid), then centroid-fan cap |
+| **Small/hidden open hole** (e.g., boot strap slot, ear base, nose back) | Mix partial `triangle_fill` with centroid fan, or assume `triangle_fill` `b=0, nm=0` always passes `MANIFOLD` | Prefer a **pure centroid fan** (`cap_loop_centroid_fan`, fresh center vertex matching adjacent `e.link_faces[0]` winding) so new edges can never form internal chord collisions rejected by Blender 5.x `MANIFOLD`; if using `triangle_fill`, verify `MANIFOLD` acceptance or roll back to pure centroid fan |
+| **Flipped thin curved overlay** (e.g., chin/mouth shell, boot straps) | Solidify before checking normals, without splitting degree-4 pinch verts, or blindly run normal-based `SOLIDIFY` (`use_even_offset=True`) over tucked-under creases | 1) Split `deg > 2` boundary verts via `bmesh.utils.vert_separate`; 2) Orient outward via reference-center normal dot product; 3) If the shell has **tucked-under lip/nose folds** (where `-normal` points outward!), build a **radial-inward solid** (`radial_solidify_inward` offsetting every inner vertex directly toward the host interior center) instead of normal-based `SOLIDIFY`; otherwise apply inward `SOLIDIFY` (`offset=-1.0`, `use_even_offset=False` to prevent corner miter spikes, thickness `clamp(0.005 * H, 1.5, 12.0)` mm and `<= 30%` host depth) |
+| **High-curvature concave N-gon** (e.g., ski goggle lens) | Triangulate directly or `triangle_fill` + unweighted Laplacian (causes wavy rim!) | Recess original N-gon `~0.004 * H` backward inside bezel; fit degree-2/3 polynomial to boundary; generate a **uniform regular quad-grid solid** (grid step `clamp(0.0017 * H, 0.8, 3.0)` mm) expanded `~0.003 * H` into the solid bezel + `~0.008 * H` thick back, remove 2×2 corner pinches, union with bezel |
+| **Large planar convex circular N-gon** (e.g., ski pole top cap, cylinder/eyebrow end, `verts >= 32`, `dev < 0.0002 * H`) | Ear-clip (`BEAUTY`) before Boolean (creates `50,000:1` chord slivers across the disc) OR blindly `poke` the concave notched N-gon produced AFTER Boolean | Pre-triangulate **convex circular** planar N-gons with `bmesh.ops.poke` **before** `MANIFOLD` union (clean radial pie-slices), keep `BEAUTY` ear-clipping for **concave** planar N-gons (boot soles), and rely on `stl_harden.py`'s concave-safe post-union N-gon triangulator |
+| **Floating exterior part** (e.g., eyes hovering off face) | Union as-is and strip non-largest shells (deletes the part!) | Extrude the part's **entire back face** (not just a corner pinhole!) `clamp(0.008 * H, 2.5, 15.0)` mm (and `<= 30%` head/body depth) inward along its back normal; delete internal dividing face (`FACES_ONLY`) |
+| **Hollow joint/collar gap** | Leave floating or over-inflate exterior | Measure inner clearance radius (`5%` quantile × `~0.72`) and add a smooth closed internal bridge cylinder buried inside both joining parts |
+| **Low-poly faceted visible part** (e.g., 181-face tail) | Leave faceted, decimate, or triangulate quads before subdividing | Extrude base `clamp(0.010 * H, 3.0, 18.0)` mm inward into parent body, cap base, `poke` tip N-gon only (keep quads!), apply Catmull-Clark `SUBSURF` (`levels=3`) |
+
+**Pre-union hard gate**: Assert `boundary == 0`, `non_manifold == 0`, `wire == 0`, `vol > 0` on EVERY part before entering Phase 3. Never apply `DECIMATE` to the merged output.
+
+> For detailed `bmesh` code recipes (e.g., `nm>2` BFS partitioning, radial-inward solidify, polynomial quad visor) and Blender 4.5+/5.x `MANIFOLD` / `float32` pitfalls, read [references/pitfall-cookbook.md](./references/pitfall-cookbook.md).
+
+---
+
+## Phase 3: `MANIFOLD` Boolean Union, Native-mm Scene Setup & `float32` STL Hardening
+
+1. **Collection `MANIFOLD` Union + Silent No-Op Guard**:
+   - Put secondary parts in a temporary collection and apply a `BOOLEAN` modifier (`operation='UNION'`, `operand_type='COLLECTION'`, `solver='MANIFOLD'`) on the largest part.
+   - **Critical**: Blender's `MANIFOLD` modifier prints a `WARNING` and **silently no-ops** without throwing if any operand fails! Always verify post-union bounding-box height / vertex count actually changed (e.g., matches full model height `H` in mm), plus `boundary == 0` and `non_manifold == 0`.
+2. **Single Outer Shell Extraction**:
+   - After confirming all floating exterior parts were rooted in Phase 2, keep only the single largest face-connected shell to strip trapped interior air pockets that confuse slicers.
+3. **Native-mm Normalization, Grounding & Blender UI Viewport Setup**:
+   - Ensure the final `.blend` uses a UI-complete factory scene (`read_factory_settings(use_empty=False)` with default objects removed) and call `configure_mm_blend_scene(obj, target_height_mm=H)` from [scripts/stl_harden.py](./scripts/stl_harden.py): uniformly scales to exact `H` (mm), centers X/Y at `0`, seats `Z_min = 0`, applies transforms, configures `METRIC / MILLIMETERS / scale_length=0.001`, and sets `VIEW_3D` `clip_start=1.0`, `clip_end >= 100000.0`, `grid_scale=0.001`, and centered initial viewport framing.
+4. **Concave-Safe, Collision-Free Triangulation & `float32` STL Hardening (Mandatory before STL export!)**:
+   - Binary STL quantizes vertices to `float32` and welds identical coordinates on import, which turns Boolean N-gons and micro-coincident seam vertices into boundary/non-manifold holes even when `.blend` reports `b=0, nm=0`!
+   - **Critical**: Never blindly `poke` all post-union N-gons! A Boolean cut on a flat disc (e.g., thumb intersecting a ski pole cap) creates a **concave N-gon**; poking it folds fan triangles across the concave notch back onto the same plane (`dot = -1.000`), producing a 2-manifold yet visually defective black Z-fighting hairline in Bambu Studio!
+   - Import and run `safe_triangulate_and_stl_harden(bm, unit="mm")` from [scripts/stl_harden.py](./scripts/stl_harden.py) BEFORE saving `.blend` and calling `bpy.ops.wm.stl_export(..., ascii_format=False, global_scale=1.0, use_scene_unit=False)`. It automatically classifies concave vs convex N-gons (vertex-disjoint `BEAUTY` ear-clipping for concave N-gons, `poke` for convex N-gons), prevents quad chord collisions, nudges `float32` duplicates/slivers by `0.005–0.025 mm` (exceeding Magics' `0.005–0.01 mm` import weld tolerance), and marks sharp edges (`> 35°`) for streak-free `.blend` viewport shading.
+
+---
+
+## Phase 4: 4 Automated QA Gates & Visual Inspection Loop
+
+Run the reusable verifier & renderer [scripts/verify_and_compare.py](./scripts/verify_and_compare.py) with `--stl-unit mm --target-height-mm <mm>` (pass `--python-exit-code 1` so failures stop immediately):
+
+```powershell
+& "<blender>" --background --python-exit-code 1 --python "<skill_dir>/scripts/verify_and_compare.py" -- `
+  --orig "<original_model>" --stl "<repaired_stl>" --out-dir "<scratch_dir>" `
+  --stl-unit mm --target-height-mm <millimeters>
+```
+
+Verify ALL 4 gates pass before delivering to the user:
+
+1. **Gate 1 & Gate 1B — Independent STL Re-Import Watertightness, Native-mm Guard & Coplanar 180° Foldover Check**:
+   - **Gate 1**: Re-imported `.stl` in a factory-empty Blender scene must produce **0 `io.stl` warnings** (zero degenerate/duplicate triangles removed), `boundary == 0`, `non_manifold == 0`, `wire == 0`, `comps == 1`, `vol > 0`, native millimeter scale (`Z > 10`, preventing Magics Inch mis-detection!), and exact height/grounding (`< 1.0 mm` error).
+   - **Gate 1B (Anti-Foldover / Slicer Hairline Gate)**: Scans every manifold edge for zero-thickness **coplanar 180° foldovers** (`dot < -0.9999`, opposite vertices coplanar `< 0.01 mm`, projected on the same side of the edge) that stay 2-manifold yet render as black Z-fighting seams in Bambu Studio. Auto-renders a **Flat-Shaded (Bambu Studio-equivalent)** close-up (`qa_foldover_flat.png`) on the worst foldover and **hard-fails** on any major foldover (`L > 5 mm * scale_f` or `A > 1.5 mm² * scale_f²`; use `--allow-foldovers` only if visually confirmed benign). Also logs extreme long slivers (`AR > 5000`, `L > 10 mm * scale_f`), auto-renders `qa_sliver_flat.png`, and logs `< 0.01 mm` micro-edge count for Magics weld-safety visibility.
+2. **Gate 2 — Hard-Asserting Forward Anti-Missing-Part Check (`Original → Repaired`) & Extra-Debris Whitelist**:
+   - `verify_and_compare.py` scales tolerances automatically to target physical height and **hard-fails (`AssertionError`, exit code 1)** if ANY component with `F > 20` disappears!
+   - **How to handle genuine unwanted fragments/debris**:
+     - Tiny open stray slivers (`F <= 20` and `boundary > 0`) are auto-classified as `DROPPED_STRAY` and logged without failing.
+     - If a larger component (`F > 20`) fails Gate 2, inspect its printed XYZ bounding box and side-by-side renders:
+       - If it is a real feature (eyes, buttons, clasps, hair strands) → root it into the parent body and re-run!
+       - If it is genuinely unwanted modeling junk (e.g., leftover boolean cutter, internal scrap sphere, floating modeling trash — confirm visually or with the user if ambiguous) → explicitly pass `--allow-dropped "<id1>,<id2>"` to `verify_and_compare.py` to whitelist ONLY those verified junk IDs.
+3. **Gate 3 — Reverse Anti-Webbing / Anti-Protrusion BVH Check (`Repaired → Original`)**:
+   - Threshold scales automatically with physical height. Review all points protruding beyond threshold and inspect `qa_max_protrusion.png` to confirm no unintended external webbing/bulge exists.
+4. **Gate 4 — Two-Stage Omnidirectional Visual Review & On-Demand Macro Close-Ups (`read_file` on renders or dedicated reviewer subagent)**:
+   - **Stage 4A — Full-Coverage Panoramic Sweep**:
+     - **360° side-by-side comparisons** (`compare_front.png`, `compare_34.png` [front-left], `compare_34_right.png` [front-right], `compare_back.png` — Left = Before, Right = After) checking every feature on BOTH sides of the character (eyes, eyebrows, nose, mouth, ears, accessories, held props, hem, boots, tail).
+     - **Low underside blind spots** (`qa_low_rear.png`, `qa_low_front.png`) specifically for crotch/skirt webbing, chin/collar gaps, and underside defects.
+     - **High 45° top-down oblique blind spots** (`qa_high_front.png`, `qa_high_back.png`) specifically for upward-facing flat caps (ski pole caps, hat crown, goggle top rim, boot uppers, shoulder tops).
+     - **Glossy MatCap reflection** (`qa_top_front_glossy.png`) to catch subtle rim waves or creases that matte clay shading hides.
+     - **Auto-targeted Flat-Shaded close-ups** (`qa_foldover_flat.png`, `qa_sliver_flat.png`, whenever generated by Gate 1B) to confirm zero slicer-visible black hairlines or coplanar overlaps.
+   - **Stage 4B — Mandatory Zoom-In Re-Inspection on Any Suspect Region**:
+     - Whenever Stage 4A spots **ANY** ambiguous dark line, tiny seam jaggedness, contact stippling, reflection anomaly, or small accessory/prop detail that is too small to judge reliably in full-body views, **do NOT pass blindly** — immediately run `verify_and_compare.py` in fast **`--closeup-only` mode** targeting those exact coordinates in STL units (`mm` for native-mm STLs; `--closeup` is repeatable; format `"[label=]x,y,z[,dist[,dx,dy,dz]]"`, automatically outputs both Smooth and Bambu-style Flat close-ups; add `--orig ... --closeup-compare` for a pixel-matched original Flat view):
+       ```powershell
+       & "<blender>" --background --python-exit-code 1 --python "<skill_dir>/scripts/verify_and_compare.py" -- `
+         --stl "<repaired_stl>" --out-dir "<scratch_dir>" --closeup-only `
+         --closeup "pole_cap=6.5,376.8,504.5,160"
+       ```
+     - Re-inspect the resulting `closeup_<label>_smooth.png` & `closeup_<label>_flat.png` before issuing `PASS`.
+
+If ANY gate fails or ANY visual defect appears, fix the root cause in the repair script, regenerate, and re-run Phase 4 until all gates and renders are spotless.
+
+---
+
+## Bundled Resources
+
+- [references/pitfall-cookbook.md](./references/pitfall-cookbook.md) — Battle-tested `bmesh` geometry recipes and Blender 4.5+/5.x `MANIFOLD` / `float32` STL pitfalls.
+- [scripts/diagnose_mesh.py](./scripts/diagnose_mesh.py) — Read-only per-component topology, curved N-gon, pinch-vertex, and floating-part diagnostic.
+- [scripts/stl_harden.py](./scripts/stl_harden.py) — Concave-safe N-gon triangulation, `float32` collision/sliver hardening, native-mm scene setup, and binary STL exporter.
+- [scripts/verify_and_compare.py](./scripts/verify_and_compare.py) — 4-gate QA verifier (STL re-import + native-mm guard, 180° foldover/sliver check, bidirectional BVH diff, omnidirectional + MatCap + macro close-up renders).
