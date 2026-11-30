@@ -18,6 +18,11 @@ import bmesh
 from mathutils import Vector
 from mathutils.kdtree import KDTree
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from timing_log import TimingLogger
+
 
 def _f32(x):
     return struct.unpack("f", struct.pack("f", x))[0]
@@ -602,49 +607,67 @@ def _main():
         default=None,
         help="Optional new name for the exported mesh object in .blend.",
     )
-    args = p.parse_args(argv)
-
-    obj = _load_mesh_into_ui_scene(args.input, args.object)
-    if args.object_name:
-        obj.name = args.object_name
-        obj.data.name = args.object_name
-
-    if args.unit == "mm" or args.target_height_mm is not None:
-        # Auto-convert legacy meter mesh (Z <= 10) to mm (*1000) when --unit mm and --target-height-mm omitted
-        zs_pre = [v.co.z for v in obj.data.vertices]
-        h_pre = max(zs_pre) - min(zs_pre) if zs_pre else 1.0
-        target_mm = args.target_height_mm
-        if target_mm is None and args.unit == "mm" and h_pre <= 10.0:
-            target_mm = h_pre * 1000.0
-            print(f"Auto-scaling legacy meter mesh ({h_pre:.5f}m) to native mm ({target_mm:.3f}mm).")
-        configure_mm_blend_scene(obj, target_height_mm=target_mm, center_xy=True, ground_z=True)
-
-    bm = bmesh.new()
-    bm.from_mesh(obj.data)
-    safe_triangulate_and_stl_harden(bm, unit=args.unit)
-    bm.to_mesh(obj.data)
-    bm.free()
-
-    n_poly = len(obj.data.polygons)
-    obj.data.polygons.foreach_set("use_smooth", [True] * n_poly)
-    obj.data.update()
-
-    if args.output_blend:
-        bpy.context.preferences.filepaths.save_version = 0
-        bpy.ops.wm.save_as_mainfile(filepath=args.output_blend)
-        print(f"Saved BLEND: {args.output_blend} ({os.path.getsize(args.output_blend)} bytes)")
-
-    bpy.ops.object.select_all(action="DESELECT")
-    obj.select_set(True)
-    bpy.context.view_layer.objects.active = obj
-    bpy.ops.wm.stl_export(
-        filepath=args.output_stl,
-        export_selected_objects=True,
-        ascii_format=False,
-        global_scale=1.0,
-        use_scene_unit=False,
+    p.add_argument(
+        "--timing-log",
+        default=None,
+        help="Optional UTF-8 JSONL timing log path (recommended inside scratch/).",
     )
-    print(f"Saved STL:   {args.output_stl} ({os.path.getsize(args.output_stl)} bytes)")
+    args = p.parse_args(argv)
+    tlog = TimingLogger(args.timing_log)
+
+    with tlog.stage(
+        "stl_harden",
+        meta={"input": args.input, "output_stl": args.output_stl, "unit": args.unit},
+    ) as top_rec:
+        with tlog.stage("stl_harden", substage="load_and_normalize"):
+            obj = _load_mesh_into_ui_scene(args.input, args.object)
+            if args.object_name:
+                obj.name = args.object_name
+                obj.data.name = args.object_name
+
+            if args.unit == "mm" or args.target_height_mm is not None:
+                # Auto-convert legacy meter mesh (Z <= 10) to mm (*1000) when --unit mm and --target-height-mm omitted
+                zs_pre = [v.co.z for v in obj.data.vertices]
+                h_pre = max(zs_pre) - min(zs_pre) if zs_pre else 1.0
+                target_mm = args.target_height_mm
+                if target_mm is None and args.unit == "mm" and h_pre <= 10.0:
+                    target_mm = h_pre * 1000.0
+                    print(f"Auto-scaling legacy meter mesh ({h_pre:.5f}m) to native mm ({target_mm:.3f}mm).")
+                configure_mm_blend_scene(obj, target_height_mm=target_mm, center_xy=True, ground_z=True)
+
+        with tlog.stage("stl_harden", substage="harden_bmesh") as sub_rec:
+            bm = bmesh.new()
+            bm.from_mesh(obj.data)
+            stats = safe_triangulate_and_stl_harden(bm, unit=args.unit)
+            bm.to_mesh(obj.data)
+            bm.free()
+
+            n_poly = len(obj.data.polygons)
+            obj.data.polygons.foreach_set("use_smooth", [True] * n_poly)
+            obj.data.update()
+            sub_rec.set_meta(verts=stats["verts"], faces=stats["faces"], min_z=round(stats["min_z"], 6))
+
+        with tlog.stage("stl_harden", substage="export_blend_stl") as sub_rec:
+            if args.output_blend:
+                bpy.context.preferences.filepaths.save_version = 0
+                bpy.ops.wm.save_as_mainfile(filepath=args.output_blend)
+                print(f"Saved BLEND: {args.output_blend} ({os.path.getsize(args.output_blend)} bytes)")
+
+            bpy.ops.object.select_all(action="DESELECT")
+            obj.select_set(True)
+            bpy.context.view_layer.objects.active = obj
+            bpy.ops.wm.stl_export(
+                filepath=args.output_stl,
+                export_selected_objects=True,
+                ascii_format=False,
+                global_scale=1.0,
+                use_scene_unit=False,
+            )
+            stl_bytes = os.path.getsize(args.output_stl)
+            print(f"Saved STL:   {args.output_stl} ({stl_bytes} bytes)")
+            sub_rec.set_meta(stl_bytes=stl_bytes)
+
+        top_rec.set_meta(verts=stats["verts"], faces=stats["faces"], unit=stats["unit"])
 
 
 if __name__ == "__main__":
