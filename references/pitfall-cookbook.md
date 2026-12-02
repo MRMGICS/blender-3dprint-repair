@@ -31,30 +31,19 @@ cv = bm.verts.new(Vector((hx, hy, safe_interior_z)))
 # Add centroid-fan triangles matching edge winding of e.link_faces[0]
 ```
 
-### 1.3 Flipped Thin Curved Shells, Bowtie Pinch Vertices & Tucked-Under Folds
-**Symptom**: An open curved surface patch (e.g., chin/muzzle or boot strap) has negative volume / red face orientation, and Solidify either puffs **outward**, shoots sharp fangs/miter spikes out of folded creases, or produces `non_manifold` edges.
+### 1.3 Flipped Thin Curved Shells, Bowtie Pinch Vertices, Narrow Strips & Tucked-Under Folds
+**Symptom**: An open curved surface patch (e.g., chin/muzzle, zipper strip, or boot strap) has negative volume / red face orientation, and Solidify either puffs **outward**, self-intersects on narrow ribbons (inducing post-union `nm=1`), shoots sharp miter spikes out of folded creases, or traps narrow Gate 1C cavities behind seated shells.
 **Traps**:
 1. Entering `0.04 m` (4 cm) instead of `0.004 m` (4 mm).
 2. Running `SOLIDIFY` with `offset=-1.0` while normals are inverted pushes the shell **outward** instead of inward.
 3. A boundary vertex with degree `> 2` (bowtie pinch where two boundary loops touch) extrudes into a non-manifold edge under Solidify.
-4. **`use_even_offset=True` miter spikes & tucked-under creases**: On sharp corners or tucked-under lip/nose folds (where a few faces curve back inward with `n.x < -0.6`), normal-based `SOLIDIFY(offset=-1.0)` extrudes along `-normal` **straight outward through the front exterior** as symmetric fang-like spikes, and `use_even_offset=True` scales miter corners up to `3×` thickness!
+4. **Over-thick Solidify on narrow strips (e.g., 11 mm zipper strip solidified to 12 mm)**: Even if `< 30%` of the host torso depth, solidifying thicker than `~30%` of the strip's **own narrow width** causes the strip to fold through itself and trigger `nm=1` during `MANIFOLD` union!
+5. **Fixed-thickness radial solidify on seated thin shells (e.g., dog muzzle over head)**: Leaves narrow 1–5 mm air gaps between muzzle back and head cheek -> Gate 1C failure!
+6. **`use_even_offset=True` miter spikes & tucked-under creases**: On sharp corners or tucked-under folds, normal-based `SOLIDIFY` with `use_even_offset=True` shoots outward spikes.
 
-**Fix**:
-1. Split any boundary vertex with `deg > 2`:
-   ```python
-   b_edges = [e for e in bm.edges if e.is_boundary]
-   vdeg = {}
-   for e in b_edges:
-       for v in e.verts:
-           vdeg[v] = vdeg.get(v, 0) + 1
-   for pv, d in vdeg.items():
-       if d > 2:
-           bmesh.utils.vert_separate(pv, [e for e in pv.link_edges if e.is_boundary])
-   ```
-2. Run `bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))`, then check average `f.normal.dot(f.calc_center_median() - ref_interior_center)`. If `< 0`, flip with `bmesh.ops.reverse_faces`.
-3. **Choose solidification method**:
-   - **If the shell wraps a convex host body AND has tucked-under folds** (e.g., muzzle/chin shell tucked under the nose): build a **radial-inward closed solid directly in `bmesh`** (`radial_solidify_inward`): offset every inner-wall vertex `v_in = v.co + (host_interior_pt - v.co).normalized() * thickness`, add reversed inner faces + perimeter rim quads matching `e.link_faces[0]` winding. Every inner vertex moves strictly toward the interior center — **mathematically impossible to shoot outward spikes through folded creases!**
-   - **Otherwise (clean straps/ribbons)**: apply `SOLIDIFY` (`solidify_mode="EXTRUDE"`, `offset=-1.0`, `use_rim=True`, `use_even_offset=False` to avoid corner miter spikes, thickness `max(1.5, min(12.0, 0.005 * H))` mm for `H` in mm, and `<= 30%` of local host thickness / ribbon width).
+**Fix** (built into `repair_ops.py`):
+1. **Seated shells resting on a solid host** (muzzle/chin, collar, nose, hat dome, boot straps/buckles): Prefer **`op_solid_plug_to_host`** (split `deg > 2` pinch verts, orient outward, cap tiny pinholes, extrude main open rims deep into `host_core_pt` and centroid-fan cap) — embeds 100% solid into the host with zero Gate 1C air pockets!
+2. **Narrow free strips/ribbons** (`op_solidify_thin_patch`): Split pinch verts, orient outward, and **double-clamp thickness to `<= min(30% host_depth, 30% self_min_width)`** with `offset=-1.0, use_even_offset=False` (or `mode="radial"` for tucked-under folds).
 
 ### 1.4 High-Curvature Concave N-gons (Ski Goggle Lens / Curved Visor)
 **Symptom**: A single N-gon with 100–500 vertices bends significantly out of plane (`> 0.0014 * H`).
@@ -82,8 +71,8 @@ cv = bm.verts.new(Vector((hx, hy, safe_interior_z)))
 
 ### 1.6 Low-Poly Faceted Visible Parts (Tails, Small Accessories)
 **Symptom**: A visible part has very few faces (`< 500`, e.g., 12-sided base) and shows hard polygonal facets that would show up after exhibition-scale 3D printing.
-**Fix**:
-1. Extrude the open base loop inward by `max(3.0, min(18.0, 0.010 * H))` mm along `(base_center - body_center).normalized()` so Catmull-Clark shrinkage never pulls the base out of the body.
+**Fix** (built into `repair_ops.op_subsurf_lowpoly`):
+1. Extrude the open base loop inward by `max(3.0, min(18.0, 0.010 * H))` mm along `(body_center - base_center).normalized()` (from base **toward** host body interior!) so Catmull-Clark shrinkage never pulls the base out of the body.
 2. Cap the extruded base loop, `bmesh.ops.poke` any tip N-gon, **keep body quads intact** (do NOT triangulate before subdivision, and NEVER decimate afterward!), apply `SUBSURF` (`subdivision_type="CATMULL_CLARK"`, `levels=3`), then triangulate and verify manifoldness.
 
 ### 1.7 Concave Boolean N-gons & Large Convex Circular Caps (Bambu Studio Black Hairline Fix)
@@ -168,5 +157,11 @@ cv = bm.verts.new(Vector((hx, hy, safe_interior_z)))
     - **Root Cause**: `EXACT` Boolean uses arbitrary-precision exact arithmetic across every overlapping bounding box in the whole mesh — its memory and CPU cost explodes super-linearly with global triangle count, even when the actual defect occupies `< 0.01%` of the surface.
     - **Fix**:
       1. **Diagnose upfront (Phase 1)**: Run `scripts/diagnose_mesh.py` (internal per-component self-intersection scan is ON by default) so pre-existing self-intersections in individual parts (e.g. tight fabric folds) are visible within seconds before any merge.
-      2. **Respect delivery tier**: For default FDM / Bambu Studio delivery, do not risk tearing sculpted folds just to drive benign raw-fold self-intersections to 0; for SLA / Magics strict zero-intersection delivery (`--strict-self-inter`), repair affected components individually *before* `MANIFOLD` union, and resolve any residual seam intersections strictly inside a small local patch/neighborhood (never whole-mesh `EXACT` Boolean unless defects are globally unisolatable and memory headroom is explicitly verified).
+      2. **Respect downstream boundary**: For Bambu Studio and `blender-3dprint-split`, do not risk tearing sculpted folds just to drive benign raw-fold self-intersections to 0. If the model must enter strict zero-intersection **`blender-3dprint-hollow`**, running Materialise Magics 29's fast intersecting-triangle fix on the watertight native-mm STL is typically 10×–50× faster and safer than Blender `EXACT`.
       3. **Short-circuit failed QA**: Rely on `verify_and_compare.py` `--no-render` during iterative local fixes and its automatic fail-fast skip of panoramic renders on numeric failure.
+
+13. **Concave N-gon Pass-Limit Truncation (`passes=15`) & Post-Magics Non-Manifold Pinch Vertices (`nm_v > 0`)**:
+    - **Trap A (`passes=15` poke fallback)**: On large Boolean unions producing 20,000+ N-gons, a fixed 15-pass loop does not finish all concave N-gons; falling back to `bmesh.ops.poke()` immediately spawns dozens of 180° coplanar foldover spikes!
+      - **Fix (built into v2 `stl_harden.py`)**: Track only the active `>4`-vert N-gon list with per-face `f.normal_update()`, converge up to `max_passes=250`, and NEVER fall back to `poke()` on concave N-gons (`concave_poke == 0`).
+    - **Trap B (Magics Overlapping Triangles vs `nm_v > 0`)**: Materialise Magics 29 flags near-parallel close folds (within distance tolerance) as "Overlapping Triangles" even when exact geometric `BVHTree.overlap == 0` (so `hollow_stl.py` accepts them!). However, Magics' intersecting-triangle repair occasionally leaves 1–5 **non-manifold multi-fan pinch vertices (`nm_v > 0`)** that fail `v.is_manifold` in `hollow_stl.py` and `split.py`.
+      - **Fix (built into v2 `mesh_utils.clean_pinch_vertices_bmesh` & `stl_harden.py`)**: Automatically detaches multi-fan pinch vertices onto separate copies nudged `~0.008 mm` toward each fan's centroid (`nm_v -> 0`, `b=0, nm_e=0, BVH_overlap=0`). Run `stl_harden.py --input magics.stl --output-stl clean.stl --no-recenter --unit mm` in ~5–10s!
